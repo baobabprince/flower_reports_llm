@@ -43,6 +43,7 @@ def init_requests_session():
     retry_strategy = Retry(
         total=3,
         status_forcelist=[502, 503, 504],
+        allowed_methods=frozenset(['GET']),
         backoff_factor=1
     )
     adapter = HTTPAdapter(max_retries=retry_strategy)
@@ -93,26 +94,74 @@ def load_existing_data(filepath="wildflowers_data.json"):
             with open(filepath, 'r', encoding='utf-8') as f:
                 content = f.read().strip()
                 if not content:
-                    logger.warning(f"{filepath} is empty, starting fresh")
-                    return []
+                    raise ValueError(f"Existing reports file '{filepath}' is empty")
                 return json.loads(content)
         except json.JSONDecodeError as e:
             logger.error(f"Error loading existing data, invalid JSON: {e}")
-            return []
+            raise ValueError(f"Existing reports file '{filepath}' contains invalid JSON") from e
+        except ValueError:
+            raise
         except Exception as e:
             logger.error(f"Error loading existing data: {e}")
-            return []
+            raise RuntimeError(f"Unable to load existing reports from '{filepath}'") from e
     logger.info(f"No existing data file found at {filepath}")
     return []
+
+
+def normalize_text(value):
+    """Normalizes text so repeated reports can be identified reliably."""
+    if value is None:
+        return ''
+    return ' '.join(str(value).split())
+
+
+def report_key(report):
+    """Returns a stable identity for a report without merging distinct sightings."""
+    if not isinstance(report, dict):
+        return None
+
+    title = normalize_text(report.get('title'))
+    date = normalize_text(report.get('date'))
+    observer = normalize_text(report.get('observer'))
+    reporter = normalize_text(report.get('reporter') or observer)
+    description = report.get('original_text', report.get('description'))
+    if isinstance(description, list):
+        description = ' '.join(normalize_text(item) for item in description)
+    else:
+        description = normalize_text(description)
+
+    if report.get('source_file'):
+        return ('tiuli', title, date, observer, description)
+    if title and date:
+        return ('wildflowers', title, date, reporter, description)
+    if title or date or reporter or description:
+        return ('report', title, date, reporter, description)
+    return None
+
+
+def deduplicate_reports(reports):
+    """Deduplicates reports while preserving the first occurrence."""
+    unique_reports = []
+    seen = set()
+    for report in reports:
+        key = report_key(report)
+        if key is None or key not in seen:
+            unique_reports.append(report)
+            if key is not None:
+                seen.add(key)
+    return unique_reports
+
 
 def save_data(data, filepath="wildflowers_data.json"):
     """Saves reports to a JSON file."""
     try:
+        data = deduplicate_reports(data)
         with open(filepath, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
         logger.info(f"Saved {len(data)} reports to {filepath}")
     except Exception as e:
         logger.error(f"Error saving data: {e}")
+        raise RuntimeError(f"Unable to save reports to '{filepath}'") from e
 
 # --- Data Sources and Scraping ---
 
@@ -127,37 +176,48 @@ def scrape_wildflowers_page(page_num, session):
         content = soup.find('div', class_='aboutBody')
         if not content:
             logger.warning(f"No content found with class 'aboutBody' on page {page_num}")
-            return []
+            return None
         bold_tags = content.find_all('b')
         reports = []
         for bold_tag in bold_tags:
+            title = bold_tag.get_text(strip=True)
+            if bold_tag.find_parent('center') or title.isdigit():
+                continue
             report = {
-                'title': bold_tag.get_text(strip=True),
+                'title': title,
                 'date': '',
                 'description': [],
                 'reporter': '',
                 'links': []
             }
-            # The date is usually in the text following the title
-            date_tag = bold_tag.find_next(string=re.compile(r'תאריך:'))
-            if date_tag:
-                report['date'] = date_tag.replace('תאריך:', '').strip()
-
-            # The reporter is usually in a mailto link
-            reporter_link = bold_tag.find_next('a', href=re.compile('mailto:'))
-            if reporter_link:
-                report['reporter'] = reporter_link.get_text(strip=True)
-
-            # Get the description text
-            description_text = ''
+            block_text = []
+            description_parts = []
             for sibling in bold_tag.next_siblings:
-                if sibling.name == 'b':
+                if getattr(sibling, 'name', None) == 'b':
                     break
-                if isinstance(sibling, NavigableString):
-                    text = sibling.strip()
-                    if text and not text.startswith('תאריך:'):
-                        description_text += text + '\n'
-            report['description'] = [d.strip() for d in description_text.strip().split('\n') if d.strip()]
+                elements = [sibling] if isinstance(sibling, NavigableString) else sibling.descendants
+                if getattr(sibling, 'name', None) == 'a':
+                    href = sibling.get('href', '')
+                    if href.startswith('mailto:'):
+                        report['reporter'] = sibling.get_text(strip=True)
+                    elif href:
+                        report['links'].append(href)
+                    continue
+                for element in elements:
+                    if not isinstance(element, NavigableString):
+                        continue
+                    text = normalize_text(element)
+                    if text:
+                        block_text.append(text)
+                        if not text.startswith('תאריך:'):
+                            description_parts.append(text)
+
+            for text in block_text:
+                date_match = re.search(r'תאריך:\s*(.+)', text)
+                if date_match:
+                    report['date'] = normalize_text(date_match.group(1))
+                    break
+            report['description'] = description_parts
             if report['title'] and report['date'] and not report['title'].startswith(('סך הכל:', '[', 'דווחים')):
                 reports.append(report)
         logger.info(f"Extracted {len(reports)} valid reports from page {page_num}")
@@ -263,19 +323,10 @@ def process_tiuli_files(existing_data, geocache, session, html_dir='tiuli_scrape
         return []
 
     new_reports = []
-    existing_reports_keys = set()
-    for report in existing_data:
-        if 'source_file' in report:
-            desc = report.get('description', [])
-            original_text = desc[0] if isinstance(desc, list) and len(desc) > 0 else ""
-            existing_reports_keys.add((
-                report['source_file'],
-                report.get('observer') or '',
-                report.get('date') or '',
-                report.get('title') or '',
-                original_text
-            ))
-
+    existing_reports_keys = {
+        key for report in existing_data
+        if (key := report_key(report)) is not None
+    }
 
     for filename in os.listdir(html_dir):
         if filename.endswith(".html"):
@@ -310,8 +361,13 @@ def process_tiuli_files(existing_data, geocache, session, html_dir='tiuli_scrape
                                 if flower_name_element:
                                     flower_name = flower_name_element.get_text(strip=True)
 
-                        # Check if report already exists in existing_data
-                        key = (filepath, observer or "", date or "", flower_name or "", original_text or "")
+                        key = report_key({
+                            'source_file': filepath,
+                            'observer': observer,
+                            'date': date,
+                            'title': flower_name,
+                            'description': [original_text],
+                        })
                         if key in existing_reports_keys:
                             continue
 
@@ -353,6 +409,8 @@ def process_tiuli_files(existing_data, geocache, session, html_dir='tiuli_scrape
 
                         report['source_file'] = filepath
                         new_reports.append(report)
+                        if key is not None:
+                            existing_reports_keys.add(key)
 
             except Exception as e:
                 logger.error(f"Error processing {filename}: {e}")
@@ -362,18 +420,29 @@ def process_tiuli_files(existing_data, geocache, session, html_dir='tiuli_scrape
 def process_wildflowers_website(existing_data, geocache, model, session):
     """Main pipeline to process the wildflowers.co.il website."""
     logger.info("Processing wildflowers.co.il...")
-    existing_titles_dates = {(r.get('title'), r.get('date')) for r in existing_data}
+    existing_report_keys = {
+        key for report in existing_data
+        if (key := report_key(report)) is not None
+    }
 
     page_num = 1
     new_data = []
     while True:
-        reports = scrape_wildflowers_page(page_num, session)
+        for attempt in range(3):
+            reports = scrape_wildflowers_page(page_num, session)
+            if reports is not None:
+                break
+            if attempt < 2:
+                logger.warning(f"Retrying page {page_num} after a scraping failure")
+                time.sleep(2 ** attempt)
+        if reports is None:
+            raise RuntimeError(f"Unable to scrape page {page_num} after 3 attempts")
         if not reports:
             break
         page_has_new_data = False
         for report in reports:
-            title_date = (report['title'], report['date'])
-            if title_date not in existing_titles_dates:
+            key = report_key(report)
+            if key is not None and key not in existing_report_keys:
                 flowers, locations = extract_flower_and_location(report, model)
                 coordinates = get_coordinates(locations, geocache, session)
                 processed_report = {
@@ -383,7 +452,7 @@ def process_wildflowers_website(existing_data, geocache, model, session):
                     'coordinates': coordinates
                 }
                 new_data.append(processed_report)
-                existing_titles_dates.add(title_date)
+                existing_report_keys.add(key)
                 page_has_new_data = True
         if not page_has_new_data:
             logger.info(f"No new reports on page {page_num}, stopping.")
@@ -403,7 +472,7 @@ def main():
     wildflowers_data = process_wildflowers_website(existing_data, geocache, model, session)
     tiuli_data = process_tiuli_files(existing_data, geocache, session)
 
-    all_data = existing_data + wildflowers_data + tiuli_data
+    all_data = deduplicate_reports(existing_data + wildflowers_data + tiuli_data)
     save_data(all_data)
     logger.info("Data processing pipeline completed.")
 
